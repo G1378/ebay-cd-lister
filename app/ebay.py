@@ -74,6 +74,8 @@ COND = {
 
 def logo_url():
     """Optional: drop logo.png/.jpg in the data folder. Uploaded to eBay once, then cached."""
+    if E("LOGO_URL"):
+        return E("LOGO_URL")
     for n in ("logo.png", "logo.jpg", "logo.jpeg"):
         p = os.path.join(DATA_DIR, n)
         if os.path.exists(p):
@@ -91,7 +93,10 @@ def logo_url():
             out = io.BytesIO()
             bg.save(out, "JPEG", quality=90)
             url = upload_image(out.getvalue())
-            open(cache, "w").write(f"{h} {url}")
+            try:
+                open(cache, "w").write(f"{h} {url}")
+            except OSError:
+                pass  # read-only filesystem (Vercel)
             return url
     return None
 

@@ -1,140 +1,309 @@
-import os, io, json, base64, hashlib, sqlite3, uuid, time, glob
-import httpx
+import json, re, time, uuid, base64, secrets
 from typing import List
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from PIL import Image, ImageOps
+from urllib.parse import urlsplit
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from . import ebay
-
-DB = os.environ.get("DB_PATH", "cds.db")
-MODEL = os.environ.get("AI_MODEL", "anthropic/claude-haiku-4.5")
-AI_BASE = os.environ.get("AI_BASE_URL", "https://openrouter.ai/api/v1")
-PROMPT = ("List every CD visible in this photo (covers, spines or cases). Return ONLY a JSON array, "
-          'each item: {"artist":"","title":"","year":null,"label":"","catno":"","genre":"","confidence":0.0}. '
-          "Only include text you can actually read or confidently recognise. No guessing, no commentary.")
+from .config import env, num, on_vercel, level, LEVEL_NAMES, CATEGORIES
+from .db import tx
+from .storage import storage
+from .pipeline import imaging, jobs, scoring
 
 app = FastAPI()
-IMG_DIR = os.path.join(os.path.dirname(DB) or ".", "img")
-os.makedirs(IMG_DIR, exist_ok=True)
+STATIC = __file__.rsplit("main.py", 1)[0] + "static/index.html"
+MAX_PART = 3_500_000  # under Vercel's 4.5 MB request limit
 
 
-def img_files(iid):
-    return sorted(glob.glob(os.path.join(IMG_DIR, f"{iid}_*.jpg")))
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    password = env("APP_PASSWORD")
+    if not password and on_vercel():
+        return JSONResponse({"detail": "Set APP_PASSWORD: this app can publish to eBay and spend AI credit."}, 503)
+    if password:
+        try:
+            given = base64.b64decode(request.headers.get("authorization", "")[6:]).decode().split(":", 1)[1]
+        except Exception:
+            given = ""
+        if not secrets.compare_digest(given.encode(), password.encode()):
+            return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="lister"'})
+    origin = request.headers.get("origin")  # block cross-site writes using cached basic-auth credentials
+    if request.method not in ("GET", "HEAD") and origin and urlsplit(origin).netloc != request.headers.get("host"):
+        return JSONResponse({"detail": "cross-origin request refused"}, 403)
+    return await call_next(request)
 
 
-def db():
-    c = sqlite3.connect(DB)
-    c.row_factory = sqlite3.Row
-    return c
+@app.get("/")
+def index():
+    return FileResponse(STATIC)
 
 
-with db() as c:
-    c.executescript("""
-    CREATE TABLE IF NOT EXISTS photos(hash TEXT PRIMARY KEY, result TEXT);
-    CREATE TABLE IF NOT EXISTS items(
-      id INTEGER PRIMARY KEY AUTOINCREMENT, sku TEXT, artist TEXT, title TEXT, year TEXT, label TEXT,
-      catno TEXT, genre TEXT, notes TEXT, price REAL DEFAULT 3.99, condition TEXT DEFAULT 'USED_VERY_GOOD',
-      confidence REAL, status TEXT DEFAULT 'draft', offer_id TEXT, listing_id TEXT, error TEXT);
-    """)
+# ---------- uploads and jobs ----------
+def _key(upload_id, n):
+    if not re.fullmatch(r"[0-9a-f]{32}", upload_id or "") or not 0 <= n < 10:
+        raise HTTPException(400, "bad upload id or part")
+    return f"uploads/{upload_id}/{n}"
 
 
-def prep(raw: bytes) -> bytes:
-    im = ImageOps.exif_transpose(Image.open(io.BytesIO(raw))).convert("RGB")
-    im.thumbnail((1568, 1568))
-    out = io.BytesIO()
-    im.save(out, "JPEG", quality=80)
-    return out.getvalue()
+@app.put("/api/uploads/{upload_id}/{n}")
+async def upload_part(upload_id: str, n: int, request: Request):
+    data = await request.body()
+    if len(data) > MAX_PART:
+        raise HTTPException(413, "part too large")
+    storage().put(_key(upload_id, n), data, "application/octet-stream")
+    return {"ok": True}
 
 
-def identify(jpg: bytes):
-    data_url = "data:image/jpeg;base64," + base64.b64encode(jpg).decode()
-    r = httpx.post(f"{AI_BASE}/chat/completions", timeout=120,
-                   headers={"Authorization": "Bearer " + os.environ["OPENROUTER_API_KEY"]},
-                   json={"model": MODEL, "max_tokens": 4000, "messages": [{"role": "user", "content": [
-                       {"type": "image_url", "image_url": {"url": data_url}},
-                       {"type": "text", "text": PROMPT}]}]})
-    r.raise_for_status()
-    j = r.json()
-    if "choices" not in j:
-        raise RuntimeError(f"OpenRouter error: {str(j)[:300]}")
-    ch = j["choices"][0]
-    txt = ch["message"].get("content") or ""
-    if isinstance(txt, list):  # some providers return content parts
-        txt = "".join(p.get("text", "") for p in txt)
-    if "[" not in txt or "]" not in txt:
-        raise RuntimeError(f"model returned no list (finish={ch.get('finish_reason')}, model={j.get('model')}): "
-                           f"{txt[:200] or '<empty>'}")
-    return json.loads(txt[txt.index("["): txt.rindex("]") + 1])
+def _assemble(upload_id, parts):
+    store, keys = storage(), [_key(str(upload_id), n) for n in range(int(parts or 0))]
+    chunks = [store.get(k) for k in keys]
+    if not chunks or any(c is None for c in chunks):
+        raise HTTPException(400, "upload is incomplete")
+    for k in keys:
+        store.delete(k)
+    return b"".join(chunks)
+
+
+def _create(raw, level_name, filename, force):
+    if level_name not in LEVEL_NAMES:
+        raise HTTPException(400, f"level must be one of {LEVEL_NAMES}")
+    try:
+        return jobs.create(raw, level_name, filename or "", force)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/jobs")
+def create_job(body: dict):
+    raw = _assemble(body.get("upload_id"), body.get("parts"))
+    job_id, cached = _create(raw, body.get("level") or "standard", body.get("filename"), bool(body.get("force")))
+    return {"job_id": job_id, "cached": cached}
 
 
 @app.post("/api/upload")
-async def upload(file: UploadFile = File(...)):
-    jpg = prep(await file.read())
-    h = hashlib.sha256(jpg).hexdigest()
-    with db() as c:
-        row = c.execute("SELECT result FROM photos WHERE hash=?", (h,)).fetchone()
-        if row:
-            return {"added": 0, "cached": True}
-        try:
-            found = identify(jpg)
-        except Exception as e:
-            raise HTTPException(502, f"AI call failed: {e}")
-        c.execute("INSERT INTO photos VALUES(?,?)", (h, json.dumps(found)))
-        for d in found:
-            if not d.get("artist") or not d.get("title"):
-                continue
-            c.execute("INSERT INTO items(sku,artist,title,year,label,catno,genre,confidence) VALUES(?,?,?,?,?,?,?,?)",
-                      (uuid.uuid4().hex[:12], d["artist"], d["title"], d.get("year") or "", d.get("label") or "",
-                       d.get("catno") or "", d.get("genre") or "", d.get("confidence")))
-    return {"added": len(found), "cached": False}
+def upload(file: UploadFile = File(...), level: str = Form("standard"), force: bool = Form(False)):
+    """Original one-shot endpoint, kept for scripts. Large or slow photos should use /api/jobs."""
+    job_id, cached = _create(file.file.read(), level, file.filename, force)
+    if cached:
+        return {"added": 0, "cached": True, "job_id": job_id}
+    end = time.time() + num("SYNC_BUDGET_SECONDS", 40)
+    while (s := jobs.summary(job_id))["status"] not in jobs.DONE and time.time() < end:
+        jobs.step(job_id)
+    if s["status"] == "failed":
+        raise HTTPException(502, f"AI call failed: {s['error']}")
+    return {"added": s["objects"], "cached": False, "job_id": job_id, "status": s["status"]}
+
+
+def _summary(job_id):
+    s = jobs.summary(job_id)
+    if not s:
+        raise HTTPException(404, "no such job")
+    return s
+
+
+@app.get("/api/jobs")
+def list_jobs():
+    with tx() as c:
+        ids = [r["id"] for r in c.all("SELECT id FROM jobs ORDER BY created_at DESC LIMIT 20")]
+    return [jobs.summary(i) for i in ids]
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str):
+    return _summary(job_id)
+
+
+@app.post("/api/jobs/{job_id}/step")
+def step_job(job_id: str):
+    _summary(job_id)
+    advanced = jobs.step(job_id)
+    return {**_summary(job_id), "busy": not advanced}
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_job(job_id: str):
+    _summary(job_id)
+    jobs.retry_job(job_id)
+    return _summary(job_id)
+
+
+@app.get("/api/jobs/{job_id}/original")
+def original(job_id: str):
+    with tx() as c:
+        j = c.one("SELECT original_key, mime FROM jobs WHERE id=?", (job_id,))
+    data = j and storage().get(j["original_key"])
+    if not data:
+        raise HTTPException(404)
+    return StreamingResponse(iter([data]), media_type=j["mime"])  # streamed: may exceed 4.5 MB
+
+
+@app.get("/api/stats")
+def stats():
+    """Cost and speed per processing level."""
+    with tx() as c:
+        rows = c.all("SELECT level, COUNT(*) AS photos, AVG(duration_ms) AS avg_ms FROM jobs GROUP BY level")
+        for r in rows:
+            r["objects"] = c.one("SELECT COUNT(*) AS n FROM items i JOIN jobs j ON j.id=i.job_id WHERE j.level=?",
+                                 (r["level"],))["n"]
+            r["calls"] = c.all(
+                "SELECT a.kind, a.provider, a.model, COUNT(*) AS requests, SUM(1-a.ok) AS failed, "
+                "SUM(a.input_tokens) AS input_tokens, SUM(a.output_tokens) AS output_tokens, "
+                "SUM(a.cost_usd) AS cost_usd, SUM(a.duration_ms) AS duration_ms FROM api_calls a "
+                "JOIN jobs j ON j.id=a.job_id WHERE j.level=? GROUP BY a.kind, a.provider, a.model", (r["level"],))
+            cost = sum(x["cost_usd"] or 0 for x in r["calls"])
+            r["cost_usd"] = cost
+            r["cost_per_photo"] = cost / r["photos"]
+            r["cost_per_object"] = cost / r["objects"] if r["objects"] else None
+    return rows
+
+
+# ---------- inventory ----------
+def _public(row, photos=0, full=False):
+    r = dict(row)
+    r["creator"] = r.get("artist")
+    r["photos"] = photos
+    r["band"] = scoring.band(r.get("identification_confidence")) if r.get("object_id") else None
+    r["bounding_box"] = json.loads(r["bounding_box"]) if r.get("bounding_box") else None
+    evidence = json.loads(r.pop("identification_evidence") or "{}")
+    r["alternatives"] = (evidence.get("model_result") or {}).get("alternatives", [])
+    if full:
+        r["identification_evidence"] = evidence
+    return r
+
+
+def _item(c, iid):
+    it = c.one("SELECT * FROM items WHERE id=?", (iid,))
+    if not it:
+        raise HTTPException(404, "no such item")
+    return it
+
+
+def _images(c, iid):
+    return [r["image_key"] for r in c.all("SELECT image_key FROM item_images WHERE item_id=? ORDER BY created_at, image_key", (iid,))]
 
 
 @app.get("/api/items")
 def items():
-    with db() as c:
-        rows = [dict(r) for r in c.execute("SELECT * FROM items ORDER BY id DESC")]
-    for r in rows:
-        r["photos"] = len(img_files(r["id"]))
-    return rows
+    with tx() as c:
+        rows = c.all("SELECT * FROM items ORDER BY id DESC")
+        counts = {r["item_id"]: r["n"] for r in c.all("SELECT item_id, COUNT(*) AS n FROM item_images GROUP BY item_id")}
+    return [_public(r, counts.get(r["id"], 0)) for r in rows]
+
+
+@app.get("/api/items/{iid}")
+def item(iid: int):
+    with tx() as c:
+        return _public(_item(c, iid), len(_images(c, iid)), full=True)
 
 
 @app.patch("/api/items/{iid}")
 def patch(iid: int, body: dict):
-    allowed = {"artist", "title", "year", "label", "catno", "genre", "notes", "price", "condition"}
-    body = {k: v for k, v in body.items() if k in allowed}
-    if not body:
+    if "creator" in body:
+        body["artist"] = body.pop("creator")
+    allowed = {"artist", "title", "year", "label", "catno", "genre", "notes", "price", "condition", "category"}
+    change = {k: v for k, v in body.items() if k in allowed}
+    if "category" in change and change["category"] not in CATEGORIES:
+        raise HTTPException(400, "unknown category")
+    confirm = bool(body.get("confirm"))
+    if not change and not confirm:
         return {}
-    with db() as c:
-        c.execute(f"UPDATE items SET {','.join(k + '=?' for k in body)} WHERE id=?", (*body.values(), iid))
+    with tx() as c:
+        it = _item(c, iid)
+        if confirm or {"title", "artist", "category"} & change.keys():  # a human correction outranks the model
+            title = change.get("title", it["title"])
+            if confirm and not title:
+                raise HTTPException(400, "add a title before confirming")
+            evidence = json.loads(it["identification_evidence"] or "{}")
+            evidence["user_corrected"] = {"at": time.time(), "was": [it["title"], it["artist"], it["category"]]}
+            change |= {"identification_status": "identified" if title else "unidentified",
+                       "needs_review": int(not title), "identification_evidence": json.dumps(evidence)}
+        c.update("items", {**change, "updated_at": time.time()}, "id=?", (iid,))
     return {"ok": True}
+
+
+@app.post("/api/items/{iid}/retry")
+def retry(iid: int):
+    try:
+        job_id = jobs.retry_item(iid)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    if not job_id:
+        raise HTTPException(400, "item has no source photo to retry from")
+    return {"job_id": job_id}
+
+
+@app.get("/api/items/{iid}/crop")
+def item_crop(iid: int):
+    with tx() as c:
+        it = _item(c, iid)
+        job = it["job_id"] and c.one("SELECT original_key FROM jobs WHERE id=?", (it["job_id"],))
+    data = it["crop_reference"] and storage().get(it["crop_reference"])
+    if not data and job and it["bounding_box"]:  # not cut yet: make it on demand
+        raw = storage().get(job["original_key"])
+        data = raw and imaging.jpeg(imaging.crop(imaging.load(raw)[0], json.loads(it["bounding_box"]), 0.02))
+    if not data:
+        raise HTTPException(404)
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.delete("/api/items/{iid}")
 def delete(iid: int):
-    with db() as c:
-        c.execute("DELETE FROM items WHERE id=?", (iid,))
-    for f in img_files(iid):
-        os.remove(f)
+    with tx() as c:
+        it = _item(c, iid)
+        keys = _images(c, iid) + ([it["crop_reference"]] if it["crop_reference"] else [])
+        c.run("DELETE FROM item_images WHERE item_id=?", (iid,))
+        c.run("DELETE FROM items WHERE id=?", (iid,))
+    for k in keys:
+        storage().delete(k)
     return {"ok": True}
 
 
+# ---------- listing photos ----------
+def _add_images(iid, blobs):
+    with tx() as c:
+        _item(c, iid)
+        n = len(_images(c, iid))
+    for raw in blobs[:max(0, 12 - n)]:
+        try:
+            im, _ = imaging.load(raw)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        key = f"items/{iid}/{uuid.uuid4().hex[:12]}.jpg"
+        storage().put(key, imaging.jpeg(imaging.fit(im, 1568), 85))
+        with tx() as c:
+            c.insert("item_images", {"image_key": key, "item_id": iid, "created_at": time.time()})
+        n += 1
+    return {"photos": n}
+
+
 @app.post("/api/items/{iid}/images")
-async def add_images(iid: int, files: List[UploadFile] = File(...)):
-    for f in files:
-        if len(img_files(iid)) >= 12:
-            break
-        jpg = prep(await f.read())
-        with open(os.path.join(IMG_DIR, f"{iid}_{uuid.uuid4().hex[:8]}.jpg"), "wb") as o:
-            o.write(jpg)
-    return {"photos": len(img_files(iid))}
+def add_images(iid: int, files: List[UploadFile] = File(...)):
+    return _add_images(iid, [f.file.read() for f in files])
+
+
+@app.post("/api/items/{iid}/images/from-upload")
+def add_uploaded_image(iid: int, body: dict):
+    return _add_images(iid, [_assemble(body.get("upload_id"), body.get("parts"))])
 
 
 @app.delete("/api/items/{iid}/images")
 def clear_images(iid: int):
-    for f in img_files(iid):
-        os.remove(f)
+    with tx() as c:
+        keys = _images(c, iid)
+        c.run("DELETE FROM item_images WHERE item_id=?", (iid,))
+    for k in keys:
+        storage().delete(k)
     return {"photos": 0}
+
+
+# ---------- eBay ----------
+def publish_blocker(it):
+    if it["category"] != "cd":
+        return "publishing currently supports CDs only"
+    if it["identification_status"] != "identified":
+        return "review and confirm this item first"
+    if not it["artist"] or not it["title"]:
+        return "artist and title are required (use 'Various Artists' for compilations)"
+    return None
 
 
 @app.post("/api/push")
@@ -142,13 +311,16 @@ def push(body: dict):
     publish = True
     results = []
     for iid in body.get("ids", []):
-        with db() as c:
-            it = c.execute("SELECT * FROM items WHERE id=? AND status!='listed'", (iid,)).fetchone()
+        with tx() as c:
+            it = c.one("SELECT * FROM items WHERE id=? AND status!='listed'", (iid,))
+            keys = _images(c, iid) if it else []
         if not it:
             continue
-        it = dict(it)
+        offer_id, listing_id = it["offer_id"], it["listing_id"]
         try:
-            datas = [open(f, "rb").read() for f in img_files(iid)]
+            if why := publish_blocker(it):
+                raise RuntimeError(why)
+            datas = [d for d in (storage().get(k) for k in keys) if d]
             if not datas:  # fall back to cover art
                 cover = ebay.find_cover(it["artist"], it["title"])
                 time.sleep(1.1)  # MusicBrainz rate limit
@@ -159,13 +331,9 @@ def push(body: dict):
             offer_id, listing_id = ebay.push(it, urls, publish)
             status, err = ("listed" if publish else "offer"), None
         except Exception as e:
-            offer_id = listing_id = None
             status, err = "error", str(e)[:500]
-        with db() as c:
-            c.execute("UPDATE items SET status=?,offer_id=?,listing_id=?,error=? WHERE id=?",
-                      (status, offer_id, listing_id, err, iid))
+        with tx() as c:
+            c.update("items", {"status": status, "offer_id": offer_id, "listing_id": listing_id, "error": err},
+                     "id=?", (iid,))
         results.append({"id": iid, "status": status, "error": err})
     return results
-
-
-app.mount("/", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static"), html=True))
