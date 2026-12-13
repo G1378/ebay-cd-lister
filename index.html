@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Media Lister</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--mut:#666;--line:#ddd;--acc:#2a5bd7;--card:#f6f6f6;--err:#c62828;--ok:#2e7d32}
+@media(prefers-color-scheme:dark){:root{--bg:#161616;--fg:#eee;--mut:#999;--line:#333;--acc:#6d9bff;--card:#212121;--err:#ef6c6c;--ok:#66bb6a}}
+*{box-sizing:border-box}body{font:14px system-ui,sans-serif;background:var(--bg);color:var(--fg);padding:20px;max-width:1300px;margin:auto}
+h1{font-size:20px;margin:0 0 16px}
+#drop{border:2px dashed var(--line);border-radius:10px;padding:28px;text-align:center;color:var(--mut);cursor:pointer;background:var(--card)}
+#drop.over{border-color:var(--acc)}
+.bar{display:flex;gap:10px;align-items:center;margin:16px 0;flex-wrap:wrap}
+button{background:var(--acc);color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer;font:inherit}
+button.sec,select{background:var(--card);color:var(--fg);border:1px solid var(--line)}
+.wrap{overflow-x:auto}table{width:100%;border-collapse:collapse}th,td{padding:4px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--mut);font-weight:500;font-size:12px}
+td input,td select{width:100%;min-width:60px;background:transparent;color:var(--fg);border:1px solid transparent;border-radius:4px;padding:5px;font:inherit}
+td input:focus,td select:focus{border-color:var(--acc);outline:0}
+td select option{background:var(--bg)}
+td img{max-width:56px;max-height:56px}
+.st{font-size:12px}.st.error,.processing_failed,.unidentified{color:var(--err)}.st.listed,.st.offer,.identified{color:var(--ok)}
+.low{background:rgba(255,170,0,.12)}
+#msg{color:var(--mut);white-space:pre-line}
+</style></head><body>
+<h1>Media Lister</h1>
+<div id="drop">Drop a photo here, or click to choose<input id="f" type="file" accept="image/*" hidden multiple></div>
+<div class="bar">
+  <label>Processing <select id="level"><option value="economy">Economy</option><option value="standard" selected>Standard</option><option value="high">High accuracy</option></select></label>
+  <label>Show <select id="filter" onchange="render()"><option value="">All</option><option value="review">Needs review</option><option value="unidentified">Unidentified / failed</option></select></label>
+  <label>Price £ <input id="bulk" type="number" step="0.01" style="width:80px"></label>
+  <button class="sec" onclick="bulk()">Apply to selected</button>
+  <span style="flex:1"></span>
+  <button onclick="pushSel()">Publish selected to eBay</button>
+</div>
+<div id="msg"></div><div id="jobs" class="bar"></div>
+<div class="wrap"><table><thead><tr><th><input type="checkbox" id="all" onchange="toggleAll()"></th><th>Object</th><th>Type</th><th>Artist / author</th><th>Title</th><th>Identification</th><th>Year</th><th>Label</th><th>Cat no</th><th>Photos</th><th>Condition</th><th>£</th><th>Listing</th><th></th></tr></thead>
+<tbody id="rows"></tbody></table></div>
+<script>
+const $=s=>document.querySelector(s);let items=[];
+const CONDS={LIKE_NEW:"Like new",USED_VERY_GOOD:"Very good",USED_GOOD:"Good",USED_ACCEPTABLE:"Acceptable"};
+const CATS=["cd","dvd","bluray","vinyl","game","book","unknown"];
+const msg=t=>$("#msg").textContent=t;
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
+async function api(url,method="GET",body){
+ const o={method};if(body!==undefined){o.body=JSON.stringify(body);o.headers={"Content-Type":"application/json"}}
+ const r=await fetch(url,o),j=await r.json().catch(()=>({}));
+ if(!r.ok)throw new Error(j.detail||`request failed (${r.status})`);return j}
+const opts=(o,sel)=>o.map(([v,l])=>`<option value="${v}" ${v==sel?'selected':''}>${l}</option>`).join("");
+async function load(){items=await api("/api/items");render()}
+function render(){
+ const f=$("#filter").value;
+ const list=items.filter(i=>!f||(f=="review"?i.needs_review:["unidentified","processing_failed"].includes(i.identification_status)));
+ $("#rows").innerHTML=list.map(i=>{const text=k=>`<td><input value="${esc(i[k])}" onchange="save(${i.id},'${k}',this.value)"></td>`;
+ return `<tr class="${i.needs_review?'low':''}">
+ <td><input type="checkbox" class="sel" value="${i.id}" ${i.status=='listed'?'disabled':''}></td>
+ <td>${i.bounding_box?`<a href="/api/items/${i.id}/crop" target="_blank"><img loading="lazy" src="/api/items/${i.id}/crop" alt="crop"></a>`:""}</td>
+ <td><select onchange="save(${i.id},'category',this.value)">${opts(CATS.map(c=>[c,c]),i.category)}</select></td>
+ ${text("artist")}${text("title")}
+ <td class="st ${i.identification_status}" title="${esc(i.identification_error||(i.alternatives.length?'Could also be: '+i.alternatives.join('; '):''))}">
+  ${esc(i.identification_status.replace("_"," "))}${i.identification_confidence?` · ${i.band} (${i.identification_confidence.toFixed(2)})`:""}
+  ${i.needs_review&&i.title?`<button class="sec" onclick="act(()=>api('/api/items/${i.id}','PATCH',{confirm:true}))">Confirm</button>`:""}
+  ${i.bounding_box&&i.status!='listed'?`<button class="sec" onclick="retry(${i.id})">Retry</button>`:""}</td>
+ ${text("year")}${text("label")}${text("catno")}
+ <td style="white-space:nowrap"><button class="sec" onclick="pick(${i.id})">📷 ${i.photos||"add"}</button>${i.photos?`<button class="sec" title="Remove photos" onclick="act(()=>api('/api/items/${i.id}/images','DELETE'))">✕</button>`:""}</td>
+ <td><select onchange="save(${i.id},'condition',this.value)">${opts(Object.entries(CONDS),i.condition)}</select></td>
+ <td style="width:80px"><input type="number" step="0.01" value="${i.price}" onchange="save(${i.id},'price',+this.value)"></td>
+ <td class="st ${i.status}" title="${esc(i.error)}">${i.status}${i.error?' ⚠':''}</td>
+ <td><button class="sec" onclick="del(${i.id})">✕</button></td></tr>`}).join("")}
+async function act(fn){try{await fn()}catch(e){msg(e.message)}await load()}
+const save=(id,k,v)=>act(()=>api("/api/items/"+id,"PATCH",{[k]:v}));
+const del=id=>{if(confirm("Delete this inventory record?"))act(()=>api("/api/items/"+id,"DELETE"))};
+async function sendFile(file){
+ const id=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,"0")).join(""),size=3e6,parts=Math.ceil(file.size/size);
+ for(let n=0;n<parts;n++){const r=await fetch(`/api/uploads/${id}/${n}`,{method:"PUT",body:file.slice(n*size,(n+1)*size)});if(!r.ok){const e=await r.json().catch(()=>({}));throw new Error(`Upload failed (${r.status}): ${e.detail||"see Vercel logs, or open /api/health"}`)}}
+ return {upload_id:id,parts}}
+async function run(jobId){
+ for(;;){const j=await api(`/api/jobs/${jobId}/step`,"POST");
+  const c=j.counts,left=c.pending||0;
+  msg(`${j.status}: ${j.objects} objects, ${c.identified||0} identified, ${c.needs_review||0} to review, ${c.unidentified||0} unidentified, ${c.processing_failed||0} failed, ${left} waiting`
+   +(j.priced?` · $${j.cost_usd.toFixed(4)}`:"")+[j.error,...j.warnings].filter(Boolean).map(w=>"\n⚠ "+w).join(""));
+  await load();showJobs();
+  if(j.status=="complete"||j.status=="failed")return;
+  if(j.busy)await new Promise(r=>setTimeout(r,4000))}}
+async function showJobs(){const js=await api("/api/jobs");
+ $("#jobs").innerHTML=js.filter(j=>j.status!="complete"||j.counts.processing_failed).map(j=>`<button class="sec" onclick="resume('${j.id}','${j.status}')">${j.status=="failed"||j.status=="complete"?"Retry":"Resume"} job ${j.id.slice(0,6)} (${j.status})</button>`).join("")}
+async function resume(id,status){await act(async()=>{if(status=="failed"||status=="complete")await api(`/api/jobs/${id}/retry`,"POST");await run(id)})}
+const retry=id=>act(async()=>{const j=await api(`/api/items/${id}/retry`,"POST");await run(j.job_id)});
+async function up(files){for(const f of files)await act(async()=>{
+ msg("Uploading "+f.name+"…");const level=$("#level").value;
+ let j=await api("/api/jobs","POST",{...await sendFile(f),level,filename:f.name});
+ if(j.cached){if(!confirm("This photo was processed before. Process it again? This adds a second set of records.")){msg("Skipped: already processed");return}
+  j=await api("/api/jobs","POST",{...await sendFile(f),level,filename:f.name,force:true})}
+ msg("Finding objects…");await run(j.job_id)})}
+function pick(id){const inp=document.createElement("input");inp.type="file";inp.accept="image/*";inp.multiple=true;
+ inp.onchange=()=>act(async()=>{msg("Uploading photos…");for(const f of inp.files)await api(`/api/items/${id}/images/from-upload`,"POST",await sendFile(f));msg("")});inp.click()}
+const sel=()=>[...document.querySelectorAll(".sel:checked")].map(e=>+e.value);
+const toggleAll=()=>document.querySelectorAll(".sel:not(:disabled)").forEach(e=>e.checked=$("#all").checked);
+async function bulk(){const p=+$("#bulk").value;if(!p)return;const ids=sel();await act(async()=>{for(const id of ids)await api("/api/items/"+id,"PATCH",{price:p})})}
+async function pushSel(){const ids=sel();if(!ids.length)return msg("Select some rows first");
+ if(!confirm(`Publish ${ids.length} live listing(s) on eBay?`))return;
+ const out=[];await act(async()=>{for(let n=0;n<ids.length;n+=5){msg(`Publishing ${n}/${ids.length}…`);out.push(...await api("/api/push","POST",{ids:ids.slice(n,n+5),publish:true}))}
+  msg(`Done: ${out.filter(x=>x.status!="error").length} ok, ${out.filter(x=>x.status=="error").length} failed (hover ⚠ for the reason)`)})}
+$("#drop").onclick=()=>$("#f").click();$("#f").onchange=e=>up([...e.target.files]);
+$("#drop").ondragover=e=>{e.preventDefault();$("#drop").classList.add("over")};
+$("#drop").ondragleave=()=>$("#drop").classList.remove("over");
+$("#drop").ondrop=e=>{e.preventDefault();$("#drop").classList.remove("over");up([...e.dataTransfer.files])};
+act(showJobs);
+</script></body></html>
