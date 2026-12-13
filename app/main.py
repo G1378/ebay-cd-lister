@@ -1,6 +1,8 @@
-import json, re, time, uuid, base64, secrets
+import json, re, time, uuid, base64, secrets, logging
 from typing import List
 from urllib.parse import urlsplit
+from fastapi.concurrency import run_in_threadpool
+from vercel.headers import set_headers
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from . import ebay
@@ -16,6 +18,7 @@ MAX_PART = 3_500_000  # under Vercel's 4.5 MB request limit
 
 @app.middleware("http")
 async def guard(request: Request, call_next):
+    set_headers(request.headers)  # Blob reads Vercel's per-request OIDC token from here
     password = env("APP_PASSWORD")
     if not password and on_vercel():
         return JSONResponse({"detail": "Set APP_PASSWORD: this app can publish to eBay and spend AI credit."}, 503)
@@ -29,12 +32,42 @@ async def guard(request: Request, call_next):
     origin = request.headers.get("origin")  # block cross-site writes using cached basic-auth credentials
     if request.method not in ("GET", "HEAD") and origin and urlsplit(origin).netloc != request.headers.get("host"):
         return JSONResponse({"detail": "cross-origin request refused"}, 403)
-    return await call_next(request)
+    try:
+        return await call_next(request)
+    except Exception as e:  # show the cause in the page (owner only: the app is behind APP_PASSWORD)
+        logging.exception("request failed")
+        return JSONResponse({"detail": f"{type(e).__name__}: {e}"[:400]}, 500)
 
 
 @app.get("/")
 def index():
     return FileResponse(STATIC)
+
+
+@app.get("/api/health")
+def health():
+    """Setup self-check. Reports which settings exist, never their values."""
+    out = {name: bool(env(name)) for name in ("APP_PASSWORD", "OPENROUTER_API_KEY", "DATABASE_URL", "POSTGRES_URL",
+                                              "BLOB_STORE_ID", "BLOB_READ_WRITE_TOKEN")}
+
+    def database():
+        with tx() as c:
+            c.one("SELECT COUNT(*) AS n FROM items")
+
+    def files():
+        store = storage()
+        store.put("health/check", b"ok", "text/plain")
+        if store.get("health/check") != b"ok":
+            raise RuntimeError("could not read back the test file")
+        store.delete("health/check")
+
+    for name, check in (("database_check", database), ("storage_check", files)):
+        try:
+            check()
+            out[name] = "ok"
+        except Exception as e:
+            out[name] = f"{type(e).__name__}: {e}"[:400]
+    return out
 
 
 # ---------- uploads and jobs ----------
@@ -49,7 +82,11 @@ async def upload_part(upload_id: str, n: int, request: Request):
     data = await request.body()
     if len(data) > MAX_PART:
         raise HTTPException(413, "part too large")
-    storage().put(_key(upload_id, n), data, "application/octet-stream")
+    key = _key(upload_id, n)
+    try:
+        await run_in_threadpool(lambda: storage().put(key, data, "application/octet-stream"))
+    except Exception as e:
+        raise HTTPException(500, f"file storage failed: {type(e).__name__}: {e}"[:400])
     return {"ok": True}
 
 

@@ -70,7 +70,7 @@ const save=(id,k,v)=>act(()=>api("/api/items/"+id,"PATCH",{[k]:v}));
 const del=id=>{if(confirm("Delete this inventory record?"))act(()=>api("/api/items/"+id,"DELETE"))};
 async function sendFile(file){
  const id=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,"0")).join(""),size=3e6,parts=Math.ceil(file.size/size);
- for(let n=0;n<parts;n++){const r=await fetch(`/api/uploads/${id}/${n}`,{method:"PUT",body:file.slice(n*size,(n+1)*size)});if(!r.ok)throw new Error("upload failed")}
+ for(let n=0;n<parts;n++){const r=await fetch(`/api/uploads/${id}/${n}`,{method:"PUT",body:file.slice(n*size,(n+1)*size)});if(!r.ok){const e=await r.json().catch(()=>({}));throw new Error(`Upload failed (${r.status}): ${e.detail||"see Vercel logs, or open /api/health"}`)}}
  return {upload_id:id,parts}}
 async function run(jobId){
  for(;;){const j=await api(`/api/jobs/${jobId}/step`,"POST");

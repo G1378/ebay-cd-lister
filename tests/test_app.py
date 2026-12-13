@@ -184,3 +184,38 @@ def test_eval_metrics_and_import_tooling(env):
              {"box": [1, 1, 10, 10], "title": "Wall", "status": "identified"}]
     m = evaluate(truth, preds)
     assert (m["missed"], m["extra"], m["duplicate_detections"], m["correct_titles"], m["false_identifications"]) == (1, 1, 1, 1, 1)
+
+
+def test_health_and_storage_errors_are_visible(env, monkeypatch):
+    from app import main
+    from vercel.headers import get_headers
+    seen = []
+
+    class Broken:
+        def put(self, *a):
+            seen.append(get_headers().get("x-vercel-oidc-token"))  # must reach the storage call
+            raise RuntimeError("Missing Blob credentials")
+
+    c = TestClient(app)
+    assert c.get("/api/health").json()["storage_check"] == "ok"
+    monkeypatch.setattr(main, "storage", Broken)
+    token = {"x-vercel-oidc-token": "tok"}
+    r = c.put(f"/api/uploads/{'b' * 32}/0", content=b"x", headers=token)
+    assert r.status_code == 500 and "Missing Blob credentials" in r.json()["detail"]
+    assert "Missing Blob" in c.get("/api/health", headers=token).json()["storage_check"]
+    assert seen == ["tok", "tok"]
+
+
+def test_supabase_connector_url_is_accepted_and_errors_are_shown(env, monkeypatch):
+    from psycopg.conninfo import conninfo_to_dict
+    from app import db, main
+    monkeypatch.setenv("POSTGRES_URL", "postgres://u:p@h.pooler.supabase.com:6543/postgres?sslmode=require&supa=base-pooler.x")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    got = conninfo_to_dict(db.pg_url())
+    assert got["sslmode"] == "require" and got["port"] == "6543" and "supa" not in got
+
+    def boom():
+        raise RuntimeError("database unreachable")
+    monkeypatch.setattr(main, "tx", boom)
+    r = TestClient(app).get("/api/items")
+    assert r.status_code == 500 and "database unreachable" in r.json()["detail"]

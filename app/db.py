@@ -9,7 +9,18 @@ _lock = threading.Lock()
 
 
 def pg_url():
-    return env("DATABASE_URL") or env("POSTGRES_URL")
+    return _clean(env("DATABASE_URL") or env("POSTGRES_URL"))
+
+
+def _clean(url):
+    """Drop provider-only query parameters (Vercel's Supabase connector adds supa=...), which libpq rejects."""
+    if not url.startswith(("postgres://", "postgresql://")) or "?" not in url:
+        return url
+    from psycopg import pq
+    known = {o.keyword.decode() for o in pq.Conninfo.get_defaults()} | {"ssl"}
+    base, query = url.rsplit("?", 1)
+    kept = "&".join(p for p in query.split("&") if p.split("=")[0] in known)
+    return f"{base}?{kept}" if kept else base
 
 
 class Conn:
